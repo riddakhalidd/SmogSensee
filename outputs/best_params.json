@@ -1,0 +1,18 @@
+{
+  "RandomForest": {
+    "max_depth": 10,
+    "max_features": 0.5,
+    "min_samples_leaf": 5,
+    "n_estimators": 200
+  },
+  "XGBoost": {
+    "learning_rate": 0.03,
+    "max_depth": 3,
+    "n_estimators": 200
+  },
+  "SVR": {
+    "regressor__svr__C": 1,
+    "regressor__svr__epsilon": 0.05,
+    "regressor__svr__gamma": 0.01
+  }
+}
