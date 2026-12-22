@@ -255,69 +255,43 @@ def fetch_live_bundle(
     weather_df = lp.fetch_weather_recent(days_back=14)
     fires_df, fires_ok = lp.fetch_fires_recent(base_date, days_back=10)
     conventions = infer_live_conventions(df_history)
+    merged = lp.build_daily_features(aqi_df, weather_df, fires_df, conventions, base_date)
+    if merged.empty:
+        raise RuntimeError("No merged daily inputs were produced for the selected base date.")
 
-    def features_for(day: date, aqi: pd.DataFrame, fires: pd.DataFrame):
-        """Build the model input for one day. Returns (daily table, input row, notes)."""
-        merged = lp.build_daily_features(aqi, weather_df, fires, conventions, day)
-        if merged.empty:
-            raise RuntimeError("No merged daily inputs were produced for the selected base date.")
-
-        # Fail clearly if the live pipeline does not create the exact training columns.
-        missing_features = [c for c in feats if c not in merged.columns]
-        if missing_features:
-            raise RuntimeError(
-                "Live feature columns do not match the trained model. Missing: "
-                + ", ".join(missing_features)
-            )
-
-        row = merged.iloc[-1][feats].astype(float)
-        missing_values = row[row.isna()].index.tolist()
-        if "pm25_today" in missing_values:
-            raise RuntimeError("The latest live PM2.5 value is missing; a forecast cannot be generated.")
-
-        # Fill other missing inputs with historical values from the same calendar month.
-        month_data = month_slice(df_history, day.month)
-        notes = []
-        for column in missing_values:
-            value = float(month_data[column].median()) if column in month_data.columns and not month_data.empty else np.nan
-            if pd.isna(value):
-                value = float(df_history[column].median()) if column in df_history.columns else np.nan
-            if pd.isna(value):
-                raise RuntimeError(f"Cannot safely fill missing feature '{column}'.")
-            row[column] = value
-            notes.append(f"{column} = {value:.2f}")
-        return merged, row, notes
-
-    merged, live_row, filled_notes = features_for(base_date, aqi_df, fires_df)
-
-    # If the last complete day is yesterday, forecast in two steps:
-    #   step 1: yesterday's reading -> estimate today
-    #   step 2: today's estimate    -> forecast tomorrow
-    two_steps = age_days == 1
-    if two_steps:
-        forecast_date = today + timedelta(days=1)
-        # Today's satellite passes are not complete either, so reuse yesterday's fire counts.
-        yesterday_fires = fires_df[pd.to_datetime(fires_df["date"]) == pd.Timestamp(base_date)]
-        fires_with_today = pd.concat(
-            [fires_df, yesterday_fires.assign(date=pd.Timestamp(today))], ignore_index=True
+    # Fail clearly if the live pipeline does not create the exact training columns.
+    missing_features = [c for c in feats if c not in merged.columns]
+    if missing_features:
+        raise RuntimeError(
+            "Live feature columns do not match the trained model. Missing: "
+            + ", ".join(missing_features)
         )
-        measured = aqi_df[pd.to_datetime(aqi_df["date"]) <= pd.Timestamp(base_date)]
 
+    live_row = merged.iloc[-1][feats].astype(float)
+    missing_values = live_row[live_row.isna()].index.tolist()
+    if "pm25_today" in missing_values:
+        raise RuntimeError("The latest live PM2.5 value is missing; a forecast cannot be generated.")
+
+    # Fill other missing inputs with historical values from the same calendar month.
+    month_data = month_slice(df_history, base_date.month)
+    filled_notes = []
+    for column in missing_values:
+        value = float(month_data[column].median()) if column in month_data.columns and not month_data.empty else np.nan
+        if pd.isna(value):
+            value = float(df_history[column].median()) if column in df_history.columns else np.nan
+        if pd.isna(value):
+            raise RuntimeError(f"Cannot safely fill missing feature '{column}'.")
+        live_row[column] = value
+        filled_notes.append(f"{column} = {value:.2f}")
+
+    x_live = pd.DataFrame([[float(live_row[c]) for c in feats]], columns=feats)
     predictions = []
     run_time = now_pkt.strftime("%Y-%m-%d %H:%M")
     current_pm = float(live_row["pm25_today"])
 
     for name in model_names:
         model = load_model(name)
-        model_row, estimate = live_row, None
-        predicted_pm = max(0.0, predict_pm25(model, model_row, feats))
-        if two_steps:
-            estimate = predicted_pm  # step 1: this is today's estimate
-            today_row = pd.DataFrame([{"date": pd.Timestamp(today), "pm25": estimate}])
-            _, model_row, _ = features_for(
-                today, pd.concat([measured, today_row], ignore_index=True), fires_with_today
-            )
-            predicted_pm = max(0.0, predict_pm25(model, model_row, feats))  # step 2: tomorrow
+        predicted_pm = max(0.0, float(model.predict(x_live)[0]))
         predicted_aqi = int(pm25_to_aqi(predicted_pm))
         predictions.append({
             "model": name,
@@ -325,8 +299,6 @@ def fetch_live_bundle(
             "pred_aqi": predicted_aqi,
             "category": aqi_category(predicted_aqi),
             "test_rmse": get_metric_placeholder(name),
-            "today_estimate": estimate,
-            "row": model_row,
         })
 
     log_rows = []
@@ -354,8 +326,6 @@ def fetch_live_bundle(
         "base_date": base_date,
         "forecast_date": forecast_date,
         "age_days": age_days,
-        "two_steps": two_steps,
-        "measured_pm": current_pm,
         "coverage": coverage,
         "is_partial": is_partial,
         "hours_note": hours_note,
@@ -512,16 +482,15 @@ with tab_live:
                 f"Latest valid PM2.5 reading is {age_days} days old ({base_date}). "
                 f"This forecast is for {forecast_date}, so it is NOT a forecast for tomorrow relative to today."
             )
-        elif bundle["is_partial"] and not bundle["two_steps"]:
+        elif bundle["is_partial"]:
             st.warning(
                 f"Using a partial-day PM2.5 reading for {base_date} ({coverage_text} coverage). "
                 f"Treat the {forecast_date} forecast as preliminary."
             )
         elif age_days == 1:
             st.info(
-                f"Today ({bundle['today']:%d %b}) is not complete yet, so the forecast has two steps: "
-                f"yesterday's full reading ({base_date:%d %b}, {coverage_text} coverage) gives an estimate for today, "
-                f"and that estimate gives the forecast for {forecast_date:%d %b}."
+                f"Using yesterday's latest complete reading ({base_date}, {coverage_text} coverage). "
+                f"The forecast target is {forecast_date}."
             )
         else:
             st.success(
@@ -534,12 +503,12 @@ with tab_live:
         if bundle["hours_note"]:
             st.caption(f"OpenAQ note: {bundle['hours_note']}")
 
+        live_row = bundle["row"]
         model_predictions = bundle["predictions"]
         selected_prediction = next(
             (p for p in model_predictions if p["model"] == selected_model_name),
             model_predictions[0],
         )
-        live_row = selected_prediction["row"]
         pred_pm = float(selected_prediction["pred_pm25"])
         pred_aqi = int(selected_prediction["pred_aqi"])
         pred_category = selected_prediction["category"]
@@ -549,13 +518,10 @@ with tab_live:
 
         st.markdown(f"### Forecast for {forecast_date.strftime('%A, %d %B %Y')}")
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric(f"Forecast PM2.5 ({forecast_date:%d %b})", f"{pred_pm:.1f} µg/m³")
-        k2.metric(f"Forecast US AQI ({forecast_date:%d %b})", f"{pred_aqi}")
-        if bundle["two_steps"]:
-            k3.metric(f"Estimated PM2.5 today ({bundle['today']:%d %b})", f"{selected_prediction['today_estimate']:.1f} µg/m³")
-        else:
-            k3.metric("Reading age", f"{age_days} day(s)")
-        k4.metric(f"Last measured PM2.5 ({base_date:%d %b})", f"{bundle['measured_pm']:.1f} µg/m³")
+        k1.metric("Predicted PM2.5", f"{pred_pm:.1f} µg/m³")
+        k2.metric("Predicted US AQI", f"{pred_aqi}")
+        k3.metric("Today's PM2.5 input", f"{float(live_row['pm25_today']):.1f} µg/m³")
+        k4.metric("Sensor data age", f"{age_days} day(s)")
         st.markdown(
             f"<div style='background:{category_color};color:white;padding:12px 16px;border-radius:9px;display:inline-block;font-weight:700;'>"
             f"{pred_category}</div>",
@@ -564,7 +530,7 @@ with tab_live:
         st.info(f"**Health advisory:** {advisory}")
         st.caption(
             f"Selected model: {selected_model_name}. Historical test RMSE: "
-            f"{test_rmse:.2f} µg/m³ for a one-day forecast (reference only; a two-step forecast is less certain)."
+            f"{test_rmse:.2f} µg/m³ (reference metric only; not a live confidence interval)."
             if test_rmse is not None else f"Selected model: {selected_model_name}."
         )
 
